@@ -6,7 +6,7 @@ include_directories(include)
 set(CMAKE_CXX_STANDARD 17)
 
 
-find_package(Boost COMPONENTS REQUIRED program_options filesystem)
+find_package(Boost COMPONENTS REQUIRED program_options)
 message(STATUS "Boost_INCLUDE_DIRS: ${Boost_INCLUDE_DIRS}")
 if (Boost_FOUND)
     include_directories(${Boost_INCLUDE_DIR})
