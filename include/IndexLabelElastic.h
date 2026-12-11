@@ -6,6 +6,7 @@
 #include "matrix.h"
 #include "hnswlib/hnswalg-static.h"
 #include "hnswlib/hnswlib.h"
+#include "space_i8.h"
 #include <mutex>
 
 template<typename dist_t> char *hnswlib::HierarchicalNSWStatic<dist_t>::static_base_data_ = NULL;
@@ -74,6 +75,33 @@ public:
         elastic_factor_ = factor;
     }
 
+    // ---- SQ8 branch: int8 base table, 128 B/vector instead of 512 B ----
+    int i8_mode_ = 0;           // 0=float32, 1=int8 全局 scale, 2=int8 逐维 scale
+    const int8_t *base_i8_ = nullptr;
+    float i8_scale_ = 1.0f;
+
+    void set_sq8(int v) { i8_mode_ = v; }
+
+    // SQ8 粗排 + fp32 复排：候选池取 rerank_pool_，用精确距离重排后取前 K
+    int rerank_pool_ = 0;
+    void set_rerank(int pool) { rerank_pool_ = pool; }
+    static inline float l2f(const float *a, const float *b, size_t n) {
+        float s = 0.f;
+        for (size_t i = 0; i < n; i++) { float d = a[i] - b[i]; s += d * d; }
+        return s;
+    }
+    void set_base_i8(const int8_t *p, float scale) { base_i8_ = p; i8_scale_ = scale; }
+
+    hnswlib::SpaceInterface<float> *make_space() {
+#ifdef USE_INNER_PRODUCT
+        return new hnswlib::InnerProductSpace(D);
+#else
+        if (i8_mode_ == 2) return new hnswlib::L2SpaceI8Dim(D);
+        if (i8_mode_ == 1) return new hnswlib::L2SpaceI8(D);
+        return new hnswlib::L2Space(D);
+#endif
+    }
+
     ResultQueue bruteforce_range_search(std::vector<size_t> &id, const float *query, unsigned K) {
         ResultQueue res;
         for (auto u: id) {
@@ -94,37 +122,60 @@ public:
         auto results = new std::pair<ANNS::IdxType, float>[query_bitmap.size() * K];
 #pragma omp parallel for schedule(dynamic, nthread)
         for (int i = 0; i < query_bitmap.size(); i++) {
+            int8_t qbuf[4096];
+            const float *qp = query + i * D;
+            const void *qv = (const void *) qp;
+            if (i8_mode_ == 1) { quantize_vec_i8(qp, qbuf, D); qv = (const void *) qbuf; }
+            else if (i8_mode_ == 2) { quantize_vec_i8_perdim(qp, qbuf, D); qv = (const void *) qbuf; }
             auto bitmap = query_bitmap[i];
             if (bitmap_list[bitmap].size() >= INDEX_ELASIIC_BOUND) {
                 if(fa_[bitmap]!=bitmap){
                     auto appr_alg = appr_alg_list[fa_[bitmap]];
                     ContainLabelFilter contain_filter(bitmap);
-                    auto hnsw_result = appr_alg->searchKnn(query + i * D, K, nprobs, &contain_filter);
-                    unsigned back_tag = K;
+                    unsigned kk = (rerank_pool_ > (int) K) ? (unsigned) rerank_pool_ : K;
+                    unsigned eff = std::max(nprobs, kk);
+                    auto hnsw_result = appr_alg->searchKnn(qv, kk, eff, &contain_filter);
+                    std::vector<std::pair<float, uint32_t>> cand;
+                    cand.reserve(kk);
                     while (!hnsw_result.empty()) {
-                        back_tag--;
+                        uint32_t id = hnsw_result.top().second;
 #ifndef ID_COMPACT
-                        results[i * K + back_tag].first = hnsw_result.top().second;
+                        cand.push_back({hnsw_result.top().first, id});
 #else
-                        results[i * K + back_tag].first = hnsw_result.top().second>>ID_OffSET;
+                        cand.push_back({hnsw_result.top().first, id >> ID_OffSET});
 #endif
-                        results[i * K + back_tag].second = hnsw_result.top().first;
                         hnsw_result.pop();
+                    }
+                    if (rerank_pool_ > (int) K)
+                        for (auto &c : cand) c.first = l2f(qp, data_ + (size_t) c.second * D, D);
+                    std::sort(cand.begin(), cand.end());
+                    for (unsigned j = 0; j < K && j < cand.size(); j++) {
+                        results[i * K + j].first = cand[j].second;
+                        results[i * K + j].second = cand[j].first;
                     }
                 }
                 else{
                     auto appr_alg = appr_alg_list[bitmap];
-                    auto hnsw_result = appr_alg->searchKnn(query + i * D, K, nprobs);
-                    unsigned back_tag = K;
+                    unsigned kk = (rerank_pool_ > (int) K) ? (unsigned) rerank_pool_ : K;
+                    unsigned eff = std::max(nprobs, kk);
+                    auto hnsw_result = appr_alg->searchKnn(qv, kk, eff);
+                    std::vector<std::pair<float, uint32_t>> cand;
+                    cand.reserve(kk);
                     while (!hnsw_result.empty()) {
-                        back_tag--;
+                        uint32_t id = hnsw_result.top().second;
 #ifndef ID_COMPACT
-                        results[i * K + back_tag].first = hnsw_result.top().second;
+                        cand.push_back({hnsw_result.top().first, id});
 #else
-                        results[i * K + back_tag].first = hnsw_result.top().second>>ID_OffSET;
+                        cand.push_back({hnsw_result.top().first, id >> ID_OffSET});
 #endif
-                        results[i * K + back_tag].second = hnsw_result.top().first;
                         hnsw_result.pop();
+                    }
+                    if (rerank_pool_ > (int) K)
+                        for (auto &c : cand) c.first = l2f(qp, data_ + (size_t) c.second * D, D);
+                    std::sort(cand.begin(), cand.end());
+                    for (unsigned j = 0; j < K && j < cand.size(); j++) {
+                        results[i * K + j].first = cand[j].second;
+                        results[i * K + j].second = cand[j].first;
                     }
                 }
             } else {
@@ -447,22 +498,20 @@ public:
                 std::cout << "\r Processing::" << (100.0 * cumulate_points) / indexed_points << "%" << std::flush;
                 continue;
             }
-#ifndef  USE_INNER_PRODUCT
-            auto l2space = new hnswlib::L2Space(D);
-            auto appr_alg = new hnswlib::HierarchicalNSWStatic<float>(l2space, points_num, HNSW_ELASTIC_M,
+            auto space = make_space();
+            auto appr_alg = new hnswlib::HierarchicalNSWStatic<float>(space, points_num, HNSW_ELASTIC_M,
                                                                       HNSW_ELASIIC_efConstruction);
-#else
-            auto ipspace = new hnswlib::InnerProductSpace(D);
-            auto appr_alg = new hnswlib::HierarchicalNSWStatic<float>(ipspace, points_num, HNSW_ELASTIC_M,
-                                                                      HNSW_ELASIIC_efConstruction);
-#endif
             std::cout << "\r Processing:: " << (100.0 * cumulate_points) / indexed_points << "%" << std::flush;
 #pragma omp parallel for schedule(dynamic, 144)
             for (int i = 0; i < points_num; i++) {
 #ifndef ID_COMPACT
-                appr_alg->addPoint(X.data + (size_t) vec_list[i] * (size_t) D, vec_list[i]);
+                const void *pv = (i8_mode_ > 0) ? (const void *) (base_i8_ + (size_t) vec_list[i] * (size_t) D)
+                                                : (const void *) (X.data + (size_t) vec_list[i] * (size_t) D);
+                appr_alg->addPoint(pv, vec_list[i]);
 #else
-                appr_alg->addPoint(X.data + (size_t) vec_list[i] * (size_t) D, (vec_list[i]<<ID_OffSET) + label_bitmap[vec_list[i]]);
+                const void *pv = (i8_mode_ > 0) ? (const void *) (base_i8_ + (size_t) vec_list[i] * (size_t) D)
+                                          : (const void *) (X.data + (size_t) vec_list[i] * (size_t) D);
+                appr_alg->addPoint(pv, (vec_list[i]<<ID_OffSET) + label_bitmap[vec_list[i]]);
 #endif
             }
             cumulate_points += points_num;
@@ -489,15 +538,9 @@ public:
     void
     load_single_static_index(hnswlib::HierarchicalNSWStatic<float> *&appr_alg, std::ifstream &fin, uint64_t bitmap) {
         auto hnsw_size = bitmap_list[bitmap].size();
-#ifndef  USE_INNER_PRODUCT
-        auto l2space = new hnswlib::L2Space(D);
-        appr_alg = new hnswlib::HierarchicalNSWStatic<float>(l2space, hnsw_size, HNSW_ELASTIC_M,
-                                                             HNSW_ELASIIC_efConstruction);
-#else
-        auto ipspace = new hnswlib::InnerProductSpace(D);
-        appr_alg = new hnswlib::HierarchicalNSWStatic<float>(ipspace, hnsw_size, HNSW_ELASTIC_M,
-                                                                      HNSW_ELASIIC_efConstruction);
-#endif
+        auto space = make_space();
+        appr_alg = new hnswlib::HierarchicalNSWStatic<float>(space, hnsw_size, HNSW_ELASTIC_M,
+                                                                  HNSW_ELASIIC_efConstruction);
         fin.read((char *) &appr_alg->enterpoint_node_, sizeof(unsigned int));
         fin.read((char *) &appr_alg->maxlevel_, sizeof(unsigned int));
         appr_alg->cur_element_count = hnsw_size;

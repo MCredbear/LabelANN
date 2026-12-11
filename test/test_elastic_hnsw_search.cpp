@@ -36,8 +36,11 @@ int main(int argc, char *argv[]) {
     char query_label_path[256] = "";
     char result_path[256] = "";
     char file_type[256] = "fvecs";
+    int i8_mode = 0;
+    int rerank = 0;
+    int fixed_ef = 0;
     while (iarg != -1) {
-        iarg = getopt_long(argc, argv, "d:s:t:k:l:e:f:", longopts, &ind);
+        iarg = getopt_long(argc, argv, "d:s:t:k:l:e:f:qQR:F:", longopts, &ind);
         switch (iarg) {
             case 'd':
                 if (optarg) {
@@ -68,14 +71,26 @@ int main(int argc, char *argv[]) {
                     strcpy(file_type, optarg);
                 }
                 break;
+            case 'q':
+                i8_mode = 1;
+                break;
+            case 'Q':
+                i8_mode = 2;
+                break;
+            case 'R':
+                rerank = atoi(optarg);
+                break;
+            case 'F':
+                fixed_ef = atoi(optarg);
+                break;
         }
     }
     sprintf(query_path, "%s%s_query.%s", source, dataset, file_type);
     sprintf(data_path, "%s%s_base.%s", source, dataset, file_type);
 #ifndef ID_COMPACT
-    sprintf(index_path, "%s%s_elastic_%.2f.hnsw", source, dataset, elastic_factor);
+    sprintf(index_path, "%s%s_elastic_%.2f%s.hnsw", source, dataset, elastic_factor, (i8_mode==1 ? "_sq8" : (i8_mode==2 ? "_sq8p" : "")));
 #else
-    sprintf(index_path, "%s%s_elastic_%.2f_compact.hnsw", source, dataset, elastic_factor);
+    sprintf(index_path, "%s%s_elastic_%.2f%s_compact.hnsw", source, dataset, elastic_factor, (i8_mode==1 ? "_sq8" : (i8_mode==2 ? "_sq8p" : "")));
 #endif
 
     sprintf(ground_path, "%s%s_gt_%s_containment.bin", source, dataset, label);
@@ -85,8 +100,24 @@ int main(int argc, char *argv[]) {
     Matrix<float> Q(query_path);
     auto gt = new std::pair<ANNS::IdxType, float>[Q.n * K];
     load_gt_file(ground_path, gt, Q.n, K);
-    hnswlib::HierarchicalNSWStatic<float>::static_base_data_ = (char *) X.data;
+    std::vector<int8_t> X8;
+    if (i8_mode == 2) {
+        X8.resize((size_t) X.n * (size_t) X.d);
+        quantize_sq8_perdim(X.data, X8.data(), (size_t) X.n, (size_t) X.d);
+        hnswlib::HierarchicalNSWStatic<float>::static_base_data_ = (char *) X8.data();
+        std::cout << "SQ8 per-dim enabled, bytes/vec=" << X.d << std::endl;
+    } else if (i8_mode == 1) {
+        X8.resize((size_t) X.n * (size_t) X.d);
+        float step = quantize_sq8(X.data, X8.data(), (size_t) X.n * (size_t) X.d);
+        hnswlib::g_i8_scale2 = step * step;
+        hnswlib::HierarchicalNSWStatic<float>::static_base_data_ = (char *) X8.data();
+        std::cout << "SQ8 enabled, step=" << step << std::endl;
+    } else {
+        hnswlib::HierarchicalNSWStatic<float>::static_base_data_ = (char *) X.data;
+    }
     IndexLabelElastic hnsw_elastic(X.n, X.d, X.data);
+    if (i8_mode > 0) { hnsw_elastic.set_sq8(i8_mode); hnsw_elastic.set_base_i8(X8.data(), 1.0f); }
+    if (rerank > 0) { hnsw_elastic.set_rerank(rerank); std::cout << "rerank pool=" << rerank << std::endl; }
     hnsw_elastic.set_elastic_factor(elastic_factor);
     hnsw_elastic.load_base_label_bitmap(base_label_path);
     hnsw_elastic.load_query_label_bitmap(query_label_path, Q.n);
@@ -106,6 +137,7 @@ int main(int argc, char *argv[]) {
     std::ofstream fout(result_path);
 #endif
     for (auto ef: efSearch) {
+        if (fixed_ef > 0 && (int) ef != fixed_ef) continue;   // 单档模式，便于 perf stat
         // search
         if (K > ef) ef = K;
         std::cout << "Start querying ..." << std::endl;

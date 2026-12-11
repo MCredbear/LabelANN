@@ -12,6 +12,9 @@ bash mkdir.sh
 
 #bash ./script/test_multi_threads.sh
 
+#bash ./script/test_int8_search.sh
+#bash ./script/test_int8_rerank_search.sh
+
 #bash ./script/test_var_label_size.sh
 
 #bash ./script/test_overlap_search.sh
